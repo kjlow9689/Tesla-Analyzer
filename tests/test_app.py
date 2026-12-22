@@ -15175,3 +15175,129 @@ def test_trip_trace_is_calibrated_to_the_trip_when_the_samples_fall_short():
     assert iv[0]["cal"] > 1.1 and abs(sum(x["kwh"] for x in iv) - trip_kwh) < 1e-6
     se = routes._trace_series(smps, iv, trip_km)
     assert abs(se["whkm"][-1] - trip_kwh * 1000 / trip_km) < 0.6
+
+
+def _trace_smp(t, v, kw, odo, gear="D", tot=None, reg=None):
+    return [t, v, kw, odo, None, 50.0, 1, gear, None, None, 30.0, tot, reg]
+
+
+def test_trip_trace_faults_found_reading_it_through():
+    """22 Dec: each of these read wrong, on drives anyone makes."""
+    from app.api import routes as R
+    S = _trace_smp
+
+    # One missing reading took a whole drive's shortfall: 86 kW for 10 s.
+    s = [S(i * 5.0, 40, 10.0 if i != 50 else None, 100 + i * .05) for i in range(101)]
+    iv = R._trace_intervals(s, 1.6)
+    assert max(x["kwh"] * 3600 / x["dt"] for x in iv) < 25 and abs(sum(x["kwh"] for x in iv) - 1.6) < 1e-6
+
+    # Energy in P was divided by the time in gear only: 2 kW read as 7.6.
+    s = [S(i * 5.0, 0, 2.0, 100, "P") for i in range(12)] + [S(60 + i * 5.0, 40, 10.0, 100 + i * .05) for i in range(60)] \
+        + [S(360 + i * 5.0, 0, 2.0, 103) for i in range(6)]
+    assert abs(R._trace_summary(s)["avg_kw_waiting"] - 2.0) < 0.4
+
+    # Km from a no-signal stretch, its time left out: 36 km/h read as 55.
+    s = [S(i * 5.0, 36, 10.0, 100 + i * .05) for i in range(121)]
+    del s[40:80]
+    assert R._trace_summary(s)["avg_moving_kmh"] == 36.0
+
+    # Readings that come to under half the trip are left alone, and say so.
+    iv = R._trace_intervals([S(i * 5.0, 36, 1.0, 100 + i * .05) for i in range(100)], 5.0)
+    assert iv[0].get("off") and "cal" not in iv[0]
+
+
+def test_trip_trace_recorder_keeps_regen_holes_and_restarts():
+    import time as _t
+    from datetime import datetime, timezone
+
+    from app.api import routes as R
+
+    now, vin = _t.time(), "VTRACEREC0000001"
+    at = lambda s: datetime.fromtimestamp(now + s, timezone.utc).isoformat()   # noqa: E731
+
+    def drive(readings, start=-300):
+        R._live_mem_fold(vin, at(start), {"Gear": "ShiftStateD", "VehicleSpeed": 20.0, "Odometer": 10.0})
+        for sec, kw in readings:
+            f = {"VehicleSpeed": 20.0 + sec % 3}
+            if kw is not None:
+                f.update({"PackVoltage": 400.0, "PackCurrent": kw * 2.5})
+            R._live_mem_fold(vin, at(start + 1 + sec), f)
+        return R._TRACE_PENDING[vin]
+    try:
+        # Braking and driving inside one 5 s step netted off: no regen at all.
+        R._LIVE_MEM[vin] = {"_sign": 1}
+        sm = R._trace_summary(drive([(i, 30.0 if (i // 2) % 2 == 0 else -10.0) for i in range(240)]))
+        assert 0.18 < sm["kwh_regen"] < 0.23 and abs(sm["kwh_power"] - 0.66) < 0.03
+        bn = R._trace_bins(R._TRACE_PENDING[vin])
+        assert abs(sum(bn["moving"]) + sum(bn["waiting"]) + sum(bn["regen"]) - sm["kwh_power"]) < 2e-3
+        # Power every 12 s: the holes went uncounted yet read as measured.
+        R._TRACE_PENDING.pop(vin)
+        R._LIVE_MEM[vin] = {"_sign": 1}
+        sm = R._trace_summary(drive([(i, 10.0 + (i % 24) / 100 if i % 12 == 0 else None) for i in range(240)]))
+        assert abs(sm["kwh_power"] - 0.66) < 0.03
+        # A restart mid-drive starts the totals again: no false regen.
+        R._TRACE_PENDING.pop(vin)
+        R._LIVE_MEM[vin] = {"_sign": 1}
+        drive([(i, 10.0) if i % 2 else (i, 10.2) for i in range(100)])
+        R._LIVE_MEM[vin] = {"_sign": 1}
+        sm = R._trace_summary(drive([(i, 10.0) if i % 2 else (i, 10.2) for i in range(90)], start=-195))
+        assert sm["kwh_regen"] == 0.0 and sm["kwh_power"] > 0.5
+    finally:
+        R._LIVE_MEM.pop(vin, None)
+        R._TRACE_PENDING.pop(vin, None)
+
+
+def test_trip_usual_is_the_middle_of_the_same_route_driven_the_same_way(session):
+    from datetime import datetime, timedelta
+
+    from app.api import routes as R
+    from app.models import Drive, Vehicle
+
+    car = Vehicle(name="U", vin="VUSUAL0000000001")
+    session.add(car)
+    session.flush()
+    t = datetime(2026, 6, 1, 8, 0)
+
+    def add(day, kwh, a="Home", b="Office", km=10.0, minutes=20.0):
+        d = Drive(vehicle_id=car.id, start_time=t + timedelta(days=day), end_time=t + timedelta(days=day, minutes=minutes),
+                  distance_km=km, duration_min=minutes, energy_used_kwh=kwh, start_location=a, end_location=b)
+        session.add(d)
+        session.flush()
+        return d
+    this = add(0, 2.0)
+    add(1, 1.4, minutes=18.0), add(2, 1.5)
+    assert R._trip_usual(session, this, {}) is None            # two others: too few to call usual
+    last = add(3, 1.6, minutes=30.0)
+    add(4, 9.0, a="Office", b="Home")                          # the other way
+    add(5, 3.0, km=16.0)                                       # a detour, 60% longer
+    add(300, 3.0)                                              # long after
+    add(6, 0.0)                                                # no energy recorded
+    got = R._trip_usual(session, this, {last.id: {"cost": 1.0}})
+    assert got == {"trips": 3, "wh_per_km": 150.0, "duration_min": 20.0, "energy_kwh": 1.5, "cost": None}
+    nameless = add(7, 1.5, a="", b="")
+    assert R._trip_usual(session, nameless, {}) is None
+
+
+def test_trip_table_every_five_minutes_adds_up_to_the_trip():
+    from app.api import routes as R
+
+    # 41 min: 90 km/h, with 5 min standing at 15-20 and no signal at 27-34.
+    s, odo = [], 500.0
+    for i in range(41 * 12 + 1):
+        m = i / 12
+        still = 15 <= m < 20
+        odo += 0.0 if still or not i else 0.125
+        if not 27 < m < 34:
+            s.append(_trace_smp(i * 5.0, 0 if still else 90, 2.0 if still else 14.4, round(odo, 3)))
+    km = s[-1][3] - s[0][3]
+    kwh = (36 * 14.4 + 5 * 2.0) / 60
+    iv = R._trace_intervals(s, kwh)
+    tb = R._trace_rows(s, iv, km, 0.8)
+    assert tb["width_min"] == 5 and len(tb["rows"]) == 9       # the last 1 min is a fifth: its own row
+    assert abs(sum(r["km"] for r in tb["rows"]) - km) < 0.05 and abs(tb["wh"] - kwh * 1000) < 2
+    assert abs(sum(r["cost"] for r in tb["rows"]) - kwh * 0.8) < 0.01
+    a, still, gap = tb["rows"][0], tb["rows"][3], tb["rows"][5]
+    assert abs(a["wh"] - 1200) < 25 and abs(a["whkm"] - 160) < 4 and abs(a["kmh"] - 90) < 1 and not a["est"]
+    assert still["whkm"] is None and still["kw"] < 2.3 and still["km"] < 0.2
+    assert gap["est"] and abs(gap["kmh"] - 90) < 2
+    assert R._trace_rows(s[:200], iv[:199])["width_min"] == 1  # 17 min

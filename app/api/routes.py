@@ -17279,12 +17279,23 @@ def _trace_note(vin: str, car: dict, stamp: float, snap: dict) -> None:
                 raw_now = float(car["PackVoltage"]) * float(car["PackCurrent"]) / 1000.0
                 kw_now = raw_now if sign > 0 else -raw_now
                 last = car.get("_tr_p")
-                if last and 0.0 < pc_t - last[0] <= 10.0:
-                    car["_tr_e"] = float(car.get("_tr_e") or 0.0) + (last[1] + kw_now) / 2.0 * (pc_t - last[0]) / 3600.0
+                # Bridged over a hole as long as a sample step may be: a
+                # shorter limit left energy out of a step still counted as
+                # measured.
+                if last and 0.0 < pc_t - last[0] <= TRACE_GAP_SEC:
+                    hrs = (pc_t - last[0]) / 3600.0
+                    car["_tr_e"] = float(car.get("_tr_e") or 0.0) + (last[1] + kw_now) / 2.0 * hrs
+                    # Regen on its own: braking between two samples would
+                    # otherwise net off against the driving beside it.
+                    lo, hi = min(last[1], kw_now), max(last[1], kw_now)
+                    if lo < 0.0:
+                        back = -(lo + hi) / 2.0 if hi <= 0.0 else lo * lo / (2.0 * (hi - lo))
+                        car["_tr_r"] = float(car.get("_tr_r") or 0.0) + back * hrs
                 car["_tr_p"] = (pc_t, kw_now)
             except (KeyError, TypeError, ValueError):
                 pass
-        speed = float(snap.get("speed_kmh") or 0.0)
+        # An invalid reading is the car coming to rest (see _spd_inv).
+        speed = 0.0 if car.get("_spd_inv") else float(snap.get("speed_kmh") or 0.0)
         shift = snap.get("shift") or "P"
         if car.get("_go") is None and shift == "P" and speed <= 0.0:
             return
@@ -17292,6 +17303,10 @@ def _trace_note(vin: str, car: dict, stamp: float, snap: dict) -> None:
         if stamp - last_t < TRACE_STEP_SEC and shift == last_g:
             return
         car["_tr_t"], car["_tr_g"] = stamp, shift
+        # The totals start again with the process: its first sample carries
+        # none, so no step is ever measured across a restart.
+        total = bool(car.get("_tr_on") and car.get("_tr_p") and stamp - car["_tr_p"][0] <= TRACE_GAP_SEC)
+        car["_tr_on"] = True
         kw = None
         try:
             if sign and stamp - float(kt.get("PackCurrent") or 0.0) <= 10.0:
@@ -17306,9 +17321,9 @@ def _trace_note(vin: str, car: dict, stamp: float, snap: dict) -> None:
                   r(snap.get("battery_level") if snap.get("battery_level") is not None else snap.get("soc"), 1),
                   (1 if clim else 0) if clim is not None else None, shift,
                   r(loc.get("latitude"), 5), r(loc.get("longitude"), 5), r(snap.get("out_temp"), 1),
-                  # The running energy total, while power is arriving.
-                  round(float(car.get("_tr_e") or 0.0), 5)
-                  if car.get("_tr_p") and stamp - car["_tr_p"][0] <= 10.0 else None]
+                  # The running totals, while power is arriving: net, and regen.
+                  round(float(car.get("_tr_e") or 0.0), 5) if total else None,
+                  round(float(car.get("_tr_r") or 0.0), 5) if total else None]
         pend = _TRACE_PENDING.setdefault(vin, [])
         pend.append(sample)
         if len(pend) > TRACE_PENDING_MAX:
@@ -17354,6 +17369,7 @@ def _trace_flush(session: Session | None = None) -> int:
             s.close()
 
 
+TRACE_KW_MAX, TRACE_KW_REGEN_MAX = 500.0, 150.0   # beyond what the pack gives or takes
 TRACE_GAP_SEC = 30.0       # a longer step between samples is a gap, not time measured
 TRACE_SERIES_MAX = 720     # points sent to the phone per series
 
@@ -17395,14 +17411,20 @@ def _trace_intervals(smps: list, trip_kwh: float | None = None) -> list[dict]:
         moving = moved if gap else v > 0.5
         # The running total of every power reading where both samples carry
         # it (from 17 Dec); else the two samples' power, averaged.
+        # A step no car could make (over TRACE_KW_MAX) is two totals that do
+        # not belong together: samples from before the restart rule.
+        regen = None
         if dt > 0 and not gap and len(a) > 11 and len(b) > 11 and a[11] is not None and b[11] is not None \
-                and float(b[11]) >= float(a[11]) - 1.0:
+                and -TRACE_KW_REGEN_MAX <= (float(b[11]) - float(a[11])) * 3600.0 / dt <= TRACE_KW_MAX:
             measured, kwh = True, float(b[11]) - float(a[11])
+            if len(a) > 12 and len(b) > 12 and a[12] is not None and b[12] is not None:
+                regen = max(float(b[12]) - float(a[12]), 0.0)
         else:
             measured = dt > 0 and not gap and a[2] is not None and b[2] is not None
             kwh = (float(a[2]) + float(b[2])) / 2.0 * dt / 3600.0 if measured else None
         iv.append({"t": float(a[0]), "dt": max(dt, 0.0), "moving": moving, "parked": a[7] == "P" and not moving,
-                   "gap": gap, "measured": measured, "kwh": kwh, "est": False})
+                   "gap": gap, "measured": measured, "kwh": kwh, "est": False,
+                   "regen": max(regen or 0.0, -(kwh or 0.0), 0.0)})
     mk = [x for x in iv if x["measured"]]
     mov_s = sum(x["dt"] for x in mk if x["moving"])
     wait_s = sum(x["dt"] for x in mk if not x["moving"])
@@ -17414,7 +17436,9 @@ def _trace_intervals(smps: list, trip_kwh: float | None = None) -> list[dict]:
     have = sum(x["kwh"] for x in mk)
     scale = 1.0
     if trip_kwh is not None and trip_kwh > 0 and sum(raw) > 0:
-        scale = max(trip_kwh - have, 0.0) / sum(raw)
+        # Within reason: one missing 5 s reading once took a whole drive's
+        # shortfall (86 kW for 10 s). The rest is shared by all, below.
+        scale = min(max((trip_kwh - have) / sum(raw), 0.5), 2.0)
     for x, e in zip(todo, raw):
         x["kwh"], x["est"] = e * scale, True
     for x in iv:
@@ -17431,31 +17455,33 @@ def _trace_intervals(smps: list, trip_kwh: float | None = None) -> list[dict]:
         if 0.5 <= f <= 2.0 and abs(f - 1.0) > 0.002:
             for x in iv:
                 x["kwh"] *= f
+                x["regen"] *= f
             iv[0]["cal"] = round(f, 3)
+        elif not 0.5 <= f <= 2.0:
+            iv[0]["off"] = True
     return iv
 
 
-def _trace_summary(smps: list, iv: list | None = None) -> dict:
+def _trace_summary(smps: list, iv: list | None = None, trip_km: float | None = None) -> dict:
     """Moving, waiting, energy and climate from a drive's samples."""
     iv = iv if iv is not None else _trace_intervals(smps)
     mov = wait = park = gap = clim_on = clim_known = 0.0
     e_mov = e_wait = regen = e_secs = e_est = 0.0
-    s_mov = s_wait = 0.0      # seconds the energy above covers, moving / standing in gear
+    s_mov = s_wait = 0.0      # seconds the energy above covers, moving / standing (in P too)
+    km_seen = 0.0             # km of the steps whose moving time is counted
     stops, standing_since, moving_before = 0, None, False
     for a, b, x in zip(smps, smps[1:], iv):
         dt = x["dt"]
         if dt <= 0:
             continue
         # Energy over every step, a no-signal one included (estimated).
-        if x["kwh"] < 0:
-            regen -= x["kwh"]
+        regen += x["regen"]
         if x["moving"]:
             e_mov += x["kwh"]
             s_mov += dt
         else:
             e_wait += x["kwh"]
-            if not x["parked"]:
-                s_wait += dt
+            s_wait += dt
         if x["measured"]:
             e_secs += dt
         elif x["est"]:
@@ -17463,6 +17489,8 @@ def _trace_summary(smps: list, iv: list | None = None) -> dict:
         if x["gap"]:
             gap += dt
             continue
+        if a[3] is not None and b[3] is not None:
+            km_seen += max(float(b[3]) - float(a[3]), 0.0)
         v, gear = float(a[1] or 0.0), a[7]
         moving = v > 0.5
         if moving:
@@ -17486,8 +17514,6 @@ def _trace_summary(smps: list, iv: list | None = None) -> dict:
     odo = [float(x[3]) for x in smps if x[3] is not None]
     km = (odo[-1] - odo[0]) if len(odo) >= 2 else None
     speeds = [float(x[1] or 0.0) for x in smps]
-    pw_m = [float(x[2]) for x in smps if x[2] is not None and float(x[1] or 0) > 0.5]
-    pw_w = [float(x[2]) for x in smps if x[2] is not None and float(x[1] or 0) <= 0.5 and x[7] != "P"]
     soc = [float(x[5]) for x in smps if x[5] is not None]
     temp = [float(x[10]) for x in smps if len(x) > 10 and x[10] is not None]
     span = float(smps[-1][0]) - float(smps[0][0]) if len(smps) > 1 else 0.0
@@ -17497,7 +17523,9 @@ def _trace_summary(smps: list, iv: list | None = None) -> dict:
         "parked_min": r(park / 60.0), "gap_min": r(gap / 60.0),
         "moving_pct": r(100.0 * mov / (mov + wait + park)) if mov + wait + park > 0 else None,
         "stops": stops, "km": r(km, 2),
-        "avg_moving_kmh": r(km / (mov / 3600.0)) if km and mov > 0 else None,
+        # Over the steps that were seen: km from a no-signal stretch, whose
+        # time is not in ``mov``, read 36 km/h as 55.
+        "avg_moving_kmh": r(km_seen / (mov / 3600.0)) if km_seen > 0 and mov > 0 else None,
         "max_kmh": r(max(speeds)) if speeds else None,
         "kwh_power": r(e_mov + e_wait, 3) if have_e else None,
         "kwh_moving": r(e_mov, 3) if have_e else None,
@@ -17505,11 +17533,11 @@ def _trace_summary(smps: list, iv: list | None = None) -> dict:
         "kwh_regen": r(regen, 3) if have_e else None,
         "kwh_estimated": r(e_est, 3) if have_e else None,
         "power_cover_pct": r(100.0 * e_secs / span) if span > 0 else None,
-        "whkm_moving": r(e_mov * 1000.0 / km) if km and km > 0.05 and have_e else None,
+        "whkm_moving": r(e_mov * 1000.0 / (trip_km or km)) if (trip_km or km or 0) > 0.05 and have_e else None,
         # From the same energy as everything else here (calibrated to the
         # trip), not the raw snapshots, so power, money and Wh/km agree.
-        "avg_kw_moving": r(e_mov * 3600.0 / s_mov, 2) if have_e and s_mov > 0 else (r(sum(pw_m) / len(pw_m), 2) if pw_m else None),
-        "avg_kw_waiting": r(e_wait * 3600.0 / s_wait, 2) if have_e and s_wait > 0 else (r(sum(pw_w) / len(pw_w), 2) if pw_w else None),
+        "avg_kw_moving": r(e_mov * 3600.0 / s_mov, 2) if have_e and s_mov > 0 else None,
+        "avg_kw_waiting": r(e_wait * 3600.0 / s_wait, 2) if have_e and s_wait > 0 else None,
         "max_kw": r(max(float(x[2]) for x in smps if x[2] is not None), 1) if any(x[2] is not None for x in smps) else None,
         "climate_on_min": r(clim_on / 60.0) if clim_known > 0 else None,
         "climate_on_pct": r(100.0 * clim_on / clim_known) if clim_known > 0 else None,
@@ -17587,12 +17615,12 @@ def _trace_bins(smps: list, iv: list | None = None) -> dict:
                     est_m[i] += kwh
                 else:
                     est_w[i] += kwh
-            if kwh < 0:
-                regen[i] += kwh
-            elif x["moving"]:
-                mov[i] += kwh
+            back = x["regen"] * share
+            regen[i] -= back
+            if x["moving"]:
+                mov[i] += kwh + back
             else:
-                wait[i] += kwh
+                wait[i] += kwh + back
             if nxt <= cut:
                 break
             cut = nxt
@@ -17603,6 +17631,57 @@ def _trace_bins(smps: list, iv: list | None = None) -> dict:
             # The estimated part of moving and waiting (no power reading then).
             "est_moving": [round(x, 4) for x in est_m], "est_waiting": [round(x, 4) for x in est_w],
             "climate": [round(c / k, 2) if k > 0 else None for c, k in zip(clim, known)]}
+
+
+def _trace_rows(smps: list, iv: list, trip_km: float | None = None, rate: float | None = None) -> dict:
+    """The drive as a table: km, speed, Wh, Wh/km, kW and money for each
+    stretch of 5 minutes (1 on a drive of up to 20, 10 or more past 5 h), so
+    long drives read against each other whatever width their bars have. Adds
+    up to the trip: the energy is calibrated and the km on the trip's scale.
+    A last stretch under a fifth of the width joins the one before."""
+    span = float(smps[-1][0]) - float(smps[0][0]) if len(smps) > 1 else 0.0
+    if span <= 0:
+        return {}
+    mins = span / 60.0
+    width = 1 if mins <= 20 else 5 if mins <= 300 else 10 if mins <= 600 else 30
+    bw = width * 60.0
+    n = max(1, int(span // bw) + (1 if span % bw >= bw / 5.0 else 0))
+    # Odometer carried over samples without one.
+    odo, last = [], next((float(x[3]) for x in smps if x[3] is not None), None)
+    for x in smps:
+        last = float(x[3]) if x[3] is not None else last
+        odo.append(last)
+    seen = (odo[-1] - odo[0]) if last is not None else 0.0
+    k = trip_km / seen if trip_km and seen > 0.2 else 1.0
+    k = k if 0.8 <= k <= 1.25 else 1.0
+    km, wh, est, top = [0.0] * n, [0.0] * n, [0.0] * n, [0.0] * n
+    t0 = float(smps[0][0])
+    for j, x in enumerate(iv):
+        dt = x["dt"]
+        if dt <= 0:
+            continue
+        ta = float(smps[j][0]) - t0
+        step = max(odo[j + 1] - odo[j], 0.0) * k if last is not None else 0.0
+        for i in range(min(int(ta // bw), n - 1), min(int((ta + dt) // bw), n - 1) + 1):
+            hi = ta + dt if i == n - 1 else min(ta + dt, (i + 1) * bw)
+            share = max(hi - max(ta, i * bw), 0.0) / dt
+            km[i] += step * share
+            wh[i] += x["kwh"] * 1000.0 * share
+            est[i] += x["kwh"] * 1000.0 * share if x["est"] else 0.0
+        i = min(int(ta // bw), n - 1)
+        top[i] = max(top[i], float(smps[j][1] or 0.0))
+    rows = []
+    for i in range(n):
+        a, b = i * width, mins if i == n - 1 else float((i + 1) * width)
+        hrs = (b - a) / 60.0
+        rows.append({"from": a, "to": round(b, 1), "km": round(km[i], 2), "kmh": round(km[i] / hrs, 1),
+                     "top": round(top[i]), "wh": round(wh[i]), "kw": round(wh[i] / 1000.0 / hrs, 1),
+                     # Under 3 km/h it is a wait: 0.1 km in 5 min read 1,402.
+                     "whkm": round(wh[i] / km[i]) if km[i] >= 3.0 * hrs and km[i] > 0.02 else None,
+                     "cost": round(wh[i] / 1000.0 * rate, 3) if rate else None,
+                     "est": bool(wh[i] > 0 and est[i] / wh[i] >= 0.2)})
+    return {"width_min": width, "rows": rows, "km": round(sum(km), 2), "wh": round(sum(wh)),
+            "min": round(mins, 1), "cost": round(sum(wh) / 1000.0 * rate, 2) if rate else None}
 
 
 def _trace_stats(smps: list, trace: dict, trip: dict) -> list[dict]:
@@ -17649,6 +17728,40 @@ def _trace_stats(smps: list, trace: dict, trip: dict) -> list[dict]:
     return rows
 
 
+USUAL_DAYS, USUAL_MIN, USUAL_KM = 180, 3, 0.25
+
+
+def _trip_usual(session: Session, d: Drive, costs: dict) -> dict | None:
+    """The middle (median) of the owner's other trips on this route: same
+    start and end, the way driven, a length within USUAL_KM of this one's,
+    in the USUAL_DAYS before it or after. None with fewer than USUAL_MIN."""
+    if not d.start_location or not d.end_location or not d.distance_km or not d.start_time:
+        return None
+    span = timedelta(days=USUAL_DAYS)
+    rows = session.execute(
+        select(Drive.id, Drive.distance_km, Drive.duration_min, Drive.energy_used_kwh)
+        .where(Drive.vehicle_id == d.vehicle_id, Drive.id != d.id,
+               Drive.start_location == d.start_location, Drive.end_location == d.end_location,
+               Drive.start_time >= d.start_time - span, Drive.start_time <= d.start_time + span,
+               Drive.distance_km >= d.distance_km * (1 - USUAL_KM),
+               Drive.distance_km <= d.distance_km * (1 + USUAL_KM))).all()
+    rows = [r for r in rows if (r.energy_used_kwh or 0) > 0 and has_valid_energy(
+        SimpleNamespace(energy_used_kwh=r.energy_used_kwh, distance_km=r.distance_km,
+                        wh_per_km=r.energy_used_kwh * 1000.0 / r.distance_km))]
+    if len(rows) < USUAL_MIN:
+        return None
+
+    def mid(vals: list, n: int) -> float | None:
+        vals = sorted(float(x) for x in vals if x is not None)
+        h = len(vals) // 2
+        return round(vals[h] if len(vals) % 2 else (vals[h - 1] + vals[h]) / 2.0, n) if len(vals) >= USUAL_MIN else None
+
+    return {"trips": len(rows), "wh_per_km": mid([r.energy_used_kwh * 1000.0 / r.distance_km for r in rows], 1),
+            "duration_min": mid([r.duration_min for r in rows if r.duration_min], 1),
+            "energy_kwh": mid([r.energy_used_kwh for r in rows], 3),
+            "cost": mid([(costs.get(r.id) or {}).get("cost") for r in rows], 2)}
+
+
 @router.get("/trip-trace")
 def trip_trace(drive_id: int = Query(...), session: Session = Depends(get_session)):
     """One trip in depth: speed, power, running Wh/km, battery and climate
@@ -17674,9 +17787,10 @@ def trip_trace(drive_id: int = Query(...), session: Session = Depends(get_sessio
     # What it cost: the same charge-layer price as the trip list (a manual
     # price on the trip wins), so the two never disagree.
     try:
-        entry = _trip_cost_map(session, d.vehicle_id).get(d.id) or {}
+        costs = _trip_cost_map(session, d.vehicle_id)
     except Exception:   # noqa: BLE001 - the charts still serve without it
-        entry = {}
+        costs = {}
+    entry = costs.get(d.id) or {}
     cost = entry.get("cost")
     if cost is not None:
         trip["cost"] = round(float(cost), 2)
@@ -17689,15 +17803,17 @@ def trip_trace(drive_id: int = Query(...), session: Session = Depends(get_sessio
         smps = _trace_samples(veh.vin, t0, t1, session)
         if len(smps) >= 3:
             iv = _trace_intervals(smps, kwh if kwh > 0 else None)
-            trace = {"points": len(smps), "summary": _trace_summary(smps, iv),
+            trace = {"points": len(smps), "summary": _trace_summary(smps, iv, dist if dist > 0 else None),
                      "series": _trace_series(smps, iv, dist if dist > 0 else None),
                      "bins": _trace_bins(smps, iv)}
             trace["stats"] = _trace_stats(smps, trace, trip)
+            trace["table"] = _trace_rows(smps, iv, dist if dist > 0 else None, trip.get("rate_kwh"))
             trace["calibration"] = iv[0].get("cal") if iv else None
+            trace["uncalibrated"] = bool(iv and iv[0].get("off"))
             # The money behind the split, at the trip's own price per kWh.
             sm, rate = trace["summary"], trip.get("rate_kwh")
             if rate and sm.get("kwh_power"):
-                hrs = (sm.get("span_min") or 0.0) / 60.0
+                hrs = (trip["duration_min"] or sm.get("span_min") or 0.0) / 60.0
                 trace["money"] = {
                     "moving": round(rate * (sm.get("kwh_moving") or 0.0), 2),
                     "waiting": round(rate * (sm.get("kwh_waiting") or 0.0), 2),
@@ -17719,7 +17835,7 @@ def trip_trace(drive_id: int = Query(...), session: Session = Depends(get_sessio
             bands.append({"band": f"{lo}–{lo + 10}" if lo < 160 else "160+", "km": round(km_b, 2),
                           "min": round(min_b, 1), "kwh": round(kwh_b, 3),
                           "whkm": round(kwh_b * 1000.0 / km_b, 1) if km_b >= 0.05 else None})
-    return {"trip": trip, "trace": trace, "bands": bands}
+    return {"trip": trip, "usual": _trip_usual(session, d, costs), "trace": trace, "bands": bands}
 
 
 @router.post("/telemetry/live")

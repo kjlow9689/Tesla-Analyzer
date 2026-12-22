@@ -1819,9 +1819,32 @@ document.addEventListener("click", (e) => {
   e.stopPropagation();
   tripDiveOpen(+b.dataset.tripDive);
 });
+// The drive stretch by stretch: a table that adds up to the trip, with the
+// hungriest and the easiest stretch named above it.
+function diveRows(tb, cur, fold) {
+  const R = (tb && tb.rows) || [];
+  if (!R.length) return "";
+  const n = (x, d = 0) => (x == null ? "–" : fmt(x, d, d > 0));
+  const at = (r) => `${fmt(r.from)}–${fmt(r.to)}`;
+  const money = tb.cost != null;
+  const far = R.filter((r) => r.whkm != null && r.km >= tb.width_min / 6);   // 10 km/h or more
+  const by = far.slice().sort((a, b) => a.whkm - b.whkm), lo = by[0], hi = by[by.length - 1];
+  const say = (r) => `<b>${at(r)} min</b>, ${fmt(r.whkm)} Wh/km at ${fmt(r.kmh)} km/h`;
+  const line = (r) => `<tr${r === hi && far.length > 2 ? ' class="hi"' : r === lo && far.length > 2 ? ' class="lo"' : ""}><td>${at(r)}</td><td>${n(r.km, 1)}</td><td>${n(r.kmh)}</td>
+    <td>${r.est ? "~" : ""}${n(r.wh)}</td><td>${n(r.whkm)}</td><td>${n(r.kw, 1)}</td>${money ? `<td>${n(r.cost, 2)}</td>` : ""}</tr>`;
+  const h1 = tb.min / 60;
+  return fold("rows", `Every ${fmt(tb.width_min)} min`, `${fmt(R.length)} rows · km, Wh, Wh/km${money ? ", " + h(cur) : ""}`, `
+    ${far.length > 2 ? `<p class="modal-hint">Most per km: ${say(hi)}.<br>Least per km: ${say(lo)}.</p>` : ""}
+    <div class="dive-table-wrap"><table class="dive-table dive-rows"><thead><tr><th>Min</th><th>km</th><th>km/h</th><th>Wh</th><th>Wh/km</th><th>kW</th>${money ? `<th>${h(cur)}</th>` : ""}</tr></thead>
+    <tbody>${R.map(line).join("")}</tbody>
+    <tfoot><tr><td>Total</td><td>${n(tb.km, 1)}</td><td>${n(tb.km / h1)}</td><td>${n(tb.wh)}</td><td>${n(tb.km >= 0.1 ? tb.wh / tb.km : null)}</td><td>${n(tb.wh / 1000 / h1, 1)}</td>${money ? `<td>${n(tb.cost, 2)}</td>` : ""}</tr></tfoot></table></div>
+    <p class="modal-hint">km/h and kW are averages over the stretch. Wh is after regen, so a downhill or braking stretch can be below 0.${R.some((r) => r.est) ? " ~ partly estimated: the car sent no power reading for some of it." : ""}</p>`);
+}
+let diveAsk = 0;
 async function tripDiveOpen(id) {
   const body = document.getElementById("trip-dive-body");
   if (!body) return;
+  const ask = ++diveAsk;   // a slower answer for a trip opened before this one is dropped
   ["dive-mix", "dive-bkm", "dive-bwh"].forEach(destroy);
   body.innerHTML = '<p class="modal-sub">Loading…</p>';
   openModal("trip-dive-modal");
@@ -1830,7 +1853,9 @@ async function tripDiveOpen(id) {
     const r = await fetch(`/api/trip-trace?drive_id=${id}`, { credentials: "same-origin" });
     if (!r.ok) throw new Error(r.status);
     j = await r.json();
+    if (ask !== diveAsk) return;
   } catch (err) {
+    if (ask !== diveAsk) return;
     body.innerHTML = `<p class="modal-sub">Could not load this trip (${h(String(err.message || err))}).</p>`;
     return;
   }
@@ -1839,58 +1864,45 @@ async function tripDiveOpen(id) {
   const v = (x, d = 0) => (x == null ? "–" : fmt(x, d));
   const when = t.start_time ? new Date(t.start_time).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
   const socUsed = t.soc_start != null && t.soc_end != null ? t.soc_start - t.soc_end : null;
-  let html = `<h2>📈 Trip #${t.id}</h2>
-    <p class="modal-sub">${h(when)}${t.route ? " · " + h(t.route) : ""}</p>
-    <h3 class="dive-h">This trip</h3>
-    <div class="dive-tiles">
-      ${tile("Distance", v(t.distance_km, 1), "km")}
-      ${tile("Time", v(t.duration_min), "min")}
-      ${tile("Energy", v(t.energy_kwh, 2), "kWh")}
-      ${tile("Efficiency", v(t.wh_per_km, 1), "Wh/km", "all energy ÷ km, waits and climate included")}
-      ${tile("Avg speed", v(t.avg_kmh), "km/h", "km ÷ the whole trip's time, waits included")}
-      ${tile("Top speed", v(t.max_kmh), "km/h")}
-      ${tile("Battery used", v(socUsed, 1), "%", t.soc_start != null ? `${fmt(t.soc_start)}% → ${fmt(t.soc_end)}%` : "")}
-      ${tile("Outside", v(t.out_temp), "°C")}
-    </div>`;
+  // Against the owner's usual on this route (the middle of the other trips
+  // there and that way): in words and a figure, never by colour alone.
+  const us = j.usual;
+  const vs = (now, was, d, word) => {
+    if (!us || now == null || !was) return "";
+    const p = 100 * (now - was) / was;
+    return `usual ${fmt(was, d)} · ${Math.abs(p) < 3 ? "about the same" : `<i class="${p < 0 ? "good" : "bad"}">${fmt(Math.abs(p))}% ${word[p < 0 ? 0 : 1]}</i>`}`;
+  };
+  const less = ["less", "more"];
   const cur = t.currency || "RM";
   const m = (x, d = 2) => (x == null ? "–" : fmt(x, d, true));
   const mon = tr && tr.money;
-  if (t.cost != null) {
-    html += `<h3 class="dive-h">Money</h3>
+  // Folded sections: open or shut as this phone left them.
+  const fold = (key, title, sum, inner) => `<details class="dive-fold" data-dive-fold="${key}"${glPref("dive_" + key, "0") === "1" ? " open" : ""}>
+    <summary><b>${title}</b><span>${sum}</span></summary>${inner}</details>`;
+  let html = `<h2>📈 Trip #${t.id}</h2>
+    <p class="modal-sub">${h(when)}${t.route ? " · " + h(t.route) : ""}${us ? `<br>Usual: the middle of your ${fmt(us.trips)} other trips on this route` : ""}</p>
     <div class="dive-tiles">
-      ${tile("Trip cost", `${cur} ${m(t.cost)}`, "", t.rate_kwh != null ? `at ${cur} ${m(t.rate_kwh, 3)}/kWh` : "")}
+      ${tile("Efficiency", v(t.wh_per_km, 1), "Wh/km", vs(t.wh_per_km, us && us.wh_per_km, 0, less) || "all energy ÷ km")}
+      ${tile("Energy", v(t.energy_kwh, 2), "kWh", socUsed != null ? `${fmt(socUsed, 1)}% of battery · ${fmt(t.soc_start, 1)} → ${fmt(t.soc_end, 1)}%` : "")}
+      ${tile("Time", v(t.duration_min), "min", vs(t.duration_min, us && us.duration_min, 0, ["quicker", "longer"]))}
+      ${t.cost != null ? tile("Cost", `${cur} ${m(t.cost)}`, "", vs(t.cost, us && us.cost, 2, less)) : ""}
+      ${tile("Distance", v(t.distance_km, 1), "km", t.out_temp != null ? `${fmt(t.out_temp)}°C outside` : "")}
+      ${tile("Speed", v(t.avg_kmh), "km/h avg", `top ${v(t.max_kmh)}${sm && sm.avg_moving_kmh != null ? ` · ${fmt(sm.avg_moving_kmh)} while moving` : ""}`)}
+    </div>`;
+  const moneyFold = t.cost == null ? "" : fold("money", "Money", `${cur} ${m(t.cost_per_km, 3)}/km`, `<div class="dive-tiles">
+      ${tile("Price", `${cur} ${m(t.rate_kwh, 3)}`, "/kWh")}
       ${tile("Per km", `${cur} ${m(t.cost_per_km, 3)}`, "", t.cost_per_km != null ? `${cur} ${m(t.cost_per_km * 100)} per 100 km` : "")}
       ${mon ? tile("Driving", `${cur} ${m(mon.moving)}`, "", "energy while moving, after regen") : ""}
       ${mon ? tile("Waiting", `${cur} ${m(mon.waiting)}`, "", mon.waiting_per_hour != null ? `climate and standby · ${cur} ${m(mon.waiting_per_hour)}/h standing` : "climate and standby") : ""}
       ${mon ? tile("Regen saved", `${cur} ${m(mon.regen_saved)}`, "", "energy braking put back") : ""}
       ${mon && mon.per_hour != null ? tile("Per hour", `${cur} ${m(mon.per_hour)}`, "", "this trip's cost over its time") : ""}
-    </div>`;
-  }
+    </div>`);
   if (sm) {
     const tot = (sm.moving_min || 0) + (sm.waiting_min || 0) + (sm.parked_min || 0);
     const seg = (k, m, label) => (m > 0 && tot > 0
       ? `<span class="dive-seg" style="flex:${m};background:${DIVE_C[k]}" title="${label}: ${fmt(m, 1)} min">${m / tot >= 0.14 ? `${fmt(m, 1)} min` : ""}</span>` : "");
     const lab = (k, m, label) => (m > 0 ? `<span><i style="background:${DIVE_C[k]}"></i>${label} <b>${fmt(m, 1)} min</b> · ${fmt(100 * m / tot)}%</span>` : "");
-    html += `<h3 class="dive-h">Moving and waiting</h3>
-      <div class="dive-split">${seg("moving", sm.moving_min, "Moving")}${seg("waiting", sm.waiting_min, "Waiting in gear")}${seg("parked", sm.parked_min, "In P")}</div>
-      <div class="dive-legend">${lab("moving", sm.moving_min, "Moving")}${lab("waiting", sm.waiting_min, "Waiting in gear")}${lab("parked", sm.parked_min, "In P")}</div>
-      <div class="dive-tiles">
-        ${tile("Avg moving speed", v(sm.avg_moving_kmh), "km/h", "km ÷ time moving only, waits left out")}
-        ${tile("Stops", v(sm.stops), "", "came to rest, 3 s or more")}
-        ${tile("Wh/km moving", v(sm.whkm_moving), "Wh/km", "energy while moving ÷ km, energy spent waiting left out")}
-        ${tile("Power moving", v(sm.avg_kw_moving, 1), "kW avg")}
-        ${tile("Power waiting", v(sm.avg_kw_waiting, 1), "kW avg", "climate and the car's own draw")}
-        ${tile("Energy waiting", v(sm.kwh_waiting, 2), "kWh", sm.kwh_power ? `${fmt(100 * (sm.kwh_waiting || 0) / sm.kwh_power)}% of the drive's` : "")}
-        ${tile("Regen", v(sm.kwh_regen, 2), "kWh", "put back by braking")}
-        ${tile("Climate on", v(sm.climate_on_pct), "%", sm.climate_on_min != null ? `${fmt(sm.climate_on_min)} min` : "")}
-      </div>
-      ${(tr.stats || []).length ? `<h3 class="dive-h">Min · average · max</h3>
-      <div class="dive-table-wrap"><table class="dive-table"><thead><tr><th></th><th>Min</th><th>Avg</th><th>Max</th></tr></thead><tbody>
-        ${tr.stats.map((r) => `<tr><td>${h(r.name)} <small>${h(r.unit)}</small>${r.note ? `<em>${h(r.note)}</em>` : ""}</td>
-          <td>${v(r.min, r.unit === "kW" || r.unit === "%" || r.unit === "°C" ? 1 : 0)}</td>
-          <td>${r.name === "Battery" && sm.soc_start != null ? `${fmt(sm.soc_start, 1)} → ${fmt(sm.soc_end, 1)}` : v(r.avg, r.unit === "kW" || r.unit === "%" || r.unit === "°C" ? 1 : 0)}</td>
-          <td>${v(r.max, r.unit === "kW" || r.unit === "%" || r.unit === "°C" ? 1 : 0)}</td></tr>`).join("")}
-      </tbody></table></div>` : ""}
+    html += `
       <h3 class="dive-h">The drive, minute by minute <small>tap or slide across to read every row at that moment</small></h3>
       <div class="dive-legend">
         <span><i style="background:${DIVE_C.moving}"></i>Energy moving</span>
@@ -1903,7 +1915,30 @@ async function tripDiveOpen(id) {
         ${sm.kwh_estimated > 0.0005 ? `<span><i class="est"></i>Striped: estimated (no power reading)</span>` : ""}
       </div>
       <div class="dive-chart mix"><canvas id="dive-mix"></canvas></div>
-      <p class="modal-hint">From ${fmt(tr.points)} readings the car streamed (one every few seconds)${sm.power_cover_pct != null ? `; power measured for ${fmt(Math.min(sm.power_cover_pct, 100))}% of the drive` : ""}${sm.gap_min > 0.5 ? `; ${fmt(sm.gap_min, 1)} min with no signal` : ""}.${sm.kwh_estimated > 0.0005 ? ` Where the car sent no power reading, its energy (${fmt(sm.kwh_estimated * 1000)} Wh, striped) is estimated from this drive's own power moving and standing, so the bars and the Wh/km line add up to the trip's own energy.` : ""}${tr.calibration && Math.abs(tr.calibration - 1) >= 0.03 ? ` The readings, taken every few seconds, came to ${fmt(100 / tr.calibration)}% of the trip's own energy (power swings between them), so the chart is scaled to the trip's: the Wh/km line ends on the trip's figure.` : ""} The trip's own figures above come from the trip.</p>`;
+      <p class="modal-hint">From ${fmt(tr.points)} readings the car streamed (one every few seconds)${sm.power_cover_pct != null ? `; power measured for ${fmt(Math.min(sm.power_cover_pct, 100))}% of the drive` : ""}${sm.gap_min > 0.5 ? `; ${fmt(sm.gap_min, 1)} min with no signal` : ""}.${sm.kwh_estimated > 0.0005 ? ` Where the car sent no power reading, its energy (${fmt(sm.kwh_estimated * 1000)} Wh, striped) is estimated from this drive's own power moving and standing.` : ""}${tr.calibration && Math.abs(tr.calibration - 1) >= 0.03 ? ` The readings, taken every few seconds, came to ${fmt(100 / tr.calibration)}% of the trip's own energy (power swings between them), so the chart is scaled to the trip's: the Wh/km line ends on the trip's figure.` : ""}${tr.uncalibrated ? " The readings came to less than half or more than double the trip's energy, so the chart is left as read and does not add up to the trip." : ""} The trip's own figures above come from the trip.</p>
+      ${diveRows(tr.table, cur, fold)}
+      ${moneyFold}
+      ${fold("moving", "Moving and waiting", `${fmt(sm.moving_min)} min moving · ${fmt(sm.waiting_min)} waiting · ${fmt(sm.stops)} stop${sm.stops === 1 ? "" : "s"}`, `
+      <div class="dive-split">${seg("moving", sm.moving_min, "Moving")}${seg("waiting", sm.waiting_min, "Waiting in gear")}${seg("parked", sm.parked_min, "In P")}</div>
+      <div class="dive-legend">${lab("moving", sm.moving_min, "Moving")}${lab("waiting", sm.waiting_min, "Waiting in gear")}${lab("parked", sm.parked_min, "In P")}</div>
+      <div class="dive-tiles">
+        ${tile("Avg moving speed", v(sm.avg_moving_kmh), "km/h", "km ÷ time moving only, waits left out")}
+        ${tile("Stops", v(sm.stops), "", "came to rest, 3 s or more")}
+        ${tile("Wh/km moving", v(sm.whkm_moving), "Wh/km", "energy while moving ÷ km, energy spent waiting left out")}
+        ${tile("Power moving", v(sm.avg_kw_moving, 1), "kW avg")}
+        ${tile("Power waiting", v(sm.avg_kw_waiting, 1), "kW avg", "climate and the car's own draw")}
+        ${tile("Energy waiting", v(sm.kwh_waiting, 2), "kWh", sm.kwh_power ? `${fmt(100 * (sm.kwh_waiting || 0) / sm.kwh_power)}% of the drive's` : "")}
+        ${tile("Regen", v(sm.kwh_regen, 2), "kWh", "put back by braking")}
+        ${tile("Climate on", v(sm.climate_on_pct), "%", sm.climate_on_min != null ? `${fmt(sm.climate_on_min)} min` : "")}
+      </div>
+`)}
+      ${(tr.stats || []).length ? fold("stats", "Min · average · max", "every measure", `
+      <div class="dive-table-wrap"><table class="dive-table"><thead><tr><th></th><th>Min</th><th>Avg</th><th>Max</th></tr></thead><tbody>
+        ${tr.stats.map((r) => `<tr><td>${h(r.name)} <small>${h(r.unit)}</small>${r.note ? `<em>${h(r.note)}</em>` : ""}</td>
+          <td>${v(r.min, r.unit === "kW" || r.unit === "%" || r.unit === "°C" ? 1 : 0)}</td>
+          <td>${r.name === "Battery" && sm.soc_start != null ? `${fmt(sm.soc_start, 1)} → ${fmt(sm.soc_end, 1)}` : v(r.avg, r.unit === "kW" || r.unit === "%" || r.unit === "°C" ? 1 : 0)}</td>
+          <td>${v(r.max, r.unit === "kW" || r.unit === "%" || r.unit === "°C" ? 1 : 0)}</td></tr>`).join("")}
+      </tbody></table></div>`) : ""}`;
   } else if (j.bands && j.bands.length) {
     html += `<h3 class="dive-h">Distance by speed <small>km</small></h3><div class="dive-chart"><canvas id="dive-bkm"></canvas></div>
       <h3 class="dive-h">Efficiency by speed <small>Wh/km</small></h3><div class="dive-chart"><canvas id="dive-bwh"></canvas></div>
@@ -1911,7 +1946,9 @@ async function tripDiveOpen(id) {
   } else {
     html += `<p class="modal-hint">No detailed record for this trip: it was driven before recording began, or the car's stream was not reaching the app. Trips from now on get speed, power, efficiency and battery charts here.</p>`;
   }
+  if (!sm) html += moneyFold;
   body.innerHTML = html;
+  body.querySelectorAll("[data-dive-fold]").forEach((d) => d.addEventListener("toggle", () => glSave("dive_" + d.dataset.diveFold, d.open ? "1" : "0")));
   const base = (yTitle) => ({
     animation: false, maintainAspectRatio: false, responsive: true,
     interaction: { mode: "index", intersect: false },
@@ -1933,7 +1970,8 @@ async function tripDiveOpen(id) {
     // One chart, one time axis, a row per measure (each row its own scale,
     // never two scales over one row): speed, energy per bin (moving and
     // waiting stacked up, regen down), running Wh/km, battery, climate.
-    const sr = tr.series, bn = tr.bins || {}, end = sr.t[sr.t.length - 1];
+    const sr = tr.series, bn = tr.bins || {}, last = sr.t[sr.t.length - 1],
+      end = Math.max(last, (bn.t || []).length * (bn.width_min || 1));   // the last bar whole
     const pts = (k) => sr.t.map((x, i) => ({ x, y: sr[k][i] })).filter((p) => p.y != null);
     const bins = (k, f = 1000) => (bn.t || []).map((x, i) => ({ x, y: bn[k][i] == null ? null : bn[k][i] * f }));
     const lineDs = (label, data, color, axis, unit, fill) => ({ type: "line", label, data, yAxisID: axis, borderColor: color,
@@ -1943,7 +1981,9 @@ async function tripDiveOpen(id) {
     const plotW = Math.max(120, (document.getElementById("dive-mix").parentElement.clientWidth || 320) - 70);
     const barW = Math.max(2, Math.floor(plotW / Math.max(1, (bn.t || []).length)) - 2);
     const barDs = (label, data, color, axis, unit) => ({ type: "bar", label, data, yAxisID: axis, backgroundColor: color,
-      borderRadius: 3, borderSkipped: false, barThickness: barW, stack: axis, _unit: unit, order: 2 });
+      // grouped false: else the energy and climate stacks stand side by side,
+      // each half a bar off its own minute.
+      grouped: false, borderRadius: 3, borderSkipped: false, barThickness: barW, stack: axis, _unit: unit, order: 2 });
     // The part of a bar the car sent no power for (estimated so the drive
     // adds up to the trip's energy) is striped, the measured part solid.
     const stripe = (color) => {
@@ -2065,7 +2105,7 @@ async function tripDiveOpen(id) {
         label: (c) => (c.parsed.y == null ? null : ` ${c.dataset.label}: ${fmt(c.parsed.y, c.dataset._unit === "Wh/km" || c.dataset._unit === "km/h" ? 0 : c.dataset._unit === "%" ? 1 : 0)} ${c.dataset._unit}`),
       } } },
       scales: {
-        x: { type: "linear", min: 0, max: end, stacked: true, grid: { display: false }, ticks: { maxTicksLimit: 7, callback: (x) => `${fmt(x)}m` } },
+        x: { type: "linear", min: 0, max: end, stacked: true, grid: { display: false }, ticks: { maxTicksLimit: 7, precision: 0, includeBounds: false, callback: (x) => `${fmt(x)}m` } },
         // Listed bottom row first.
         yC: row("Climate on, % of each bar's time", 1.3, { min: 0, max: 145, grace: 0, ticks: { stepSize: 100, font: { size: 10 } } }),
         yS: row("Battery %", 2),
