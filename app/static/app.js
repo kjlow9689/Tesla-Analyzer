@@ -326,18 +326,45 @@ function spotLocOk(v) {
 }
 function spotLocAsk() {
   if (!("geolocation" in navigator)) return "";
+  if (spotLocOk()) return `<p class="modal-hint spot-loc"><b class="spot-loc-ok">📍 Location allowed ✓</b>
+    <span>Nothing to tap. If the iPhone asks again when you open the Live page, choose Allow.</span></p>`;
   return `<p class="modal-hint spot-loc"><button type="button" class="btn" data-spot-loc>📍 Allow location for car parks</button>
     <span data-spot-locmsg>Lets Auto Spot see a car park where your phone still has signal. Used only when the car's signal is gone.</span></p>`;
 }
 document.addEventListener("click", (e) => {
   const b = e.target.closest && e.target.closest("[data-spot-loc]");
   if (!b) return;
-  const msg = b.parentElement.querySelector("[data-spot-locmsg]");
-  navigator.geolocation.getCurrentPosition(
-    () => { if (msg) msg.textContent = "Location allowed ✓"; spotSky.c = null; spotLocOk(true); spotLog("phone location allowed"); },
-    (er) => { if (msg) msg.textContent = er && er.code === 1 ? "Location blocked: allow it for this site in the phone's settings." : "Allowed, no fix right now."; spotSky.c = null; },
+  const box = b.parentElement, msg = box.querySelector("[data-spot-locmsg]");
+  const ok = () => { spotSky.c = null; spotLocOk(true); spotLog("phone location allowed"); box.outerHTML = spotLocAsk(); };
+  navigator.geolocation.getCurrentPosition(ok,
+    (er) => {
+      spotSky.c = null;
+      // Timed out: the 10 s run only once it is allowed, so it was, with no
+      // fix here (a basement). Remembered like any other.
+      if (er && er.code === 3) { ok(); return; }
+      if (msg) msg.textContent = er && er.code === 1 ? "Location blocked: allow it for this site in the phone's settings." : "No location from the phone right now: try again outdoors.";
+    },
     { enableHighAccuracy: true, timeout: 10000 });
 });
+// An iPhone can forget a home-screen app's location permission once the app is
+// fully closed, and would then ask in the car park, with nobody to tap. Asked
+// instead as the Live page first opens, once per opening of the app, only if it
+// was allowed here before, and never with the car in gear or moving.
+function spotLocEarly() {
+  if (spotLocEarly.done || STATIC_MODE || !("geolocation" in navigator)) return;
+  if (!spotLocOk() || !spotAutoOn() || !spotOnLive()) return;
+  const L = glLiveState.data, nw = (L && L.now) || {};
+  // Only once the car itself has said Park, heard this visit: a kept reading,
+  // or a gear not known yet (shown as P), may be a car being driven.
+  if (!glLiveState.heard || nw.gear_raw !== "ShiftStateP" || spotSpeed(nw) > 0) return;
+  spotLocEarly.done = true;
+  const ask = () => navigator.geolocation.getCurrentPosition(() => {},
+    (e) => { if (e && e.code === 1) { spotLocOk(false); spotLog("phone location refused"); } },
+    { maximumAge: 600000, timeout: 10000 });
+  if (navigator.permissions && navigator.permissions.query) {
+    navigator.permissions.query({ name: "geolocation" }).then((q) => { if (q.state !== "granted") ask(); }, ask);
+  } else ask();
+}
 let spotInput = null;
 function spotTake() {
   if (!spotInput) {
@@ -369,8 +396,8 @@ async function spotShrink(file) {
 }
 function spotSay(msg) {
   spot.msg = msg; spot.msgT = Date.now();
-  if (lastData) { renderKpis(lastData); if (document.body.classList.contains("glance-on")) renderGlance(lastData); }
-  setTimeout(() => { if (Date.now() - spot.msgT >= 5900) { spot.msg = ""; if (lastData) { renderKpis(lastData); if (document.body.classList.contains("glance-on")) renderGlance(lastData); } } }, 6000);
+  if (lastData) { renderKpis(lastData); if (glanceVisible()) renderGlance(lastData); }
+  setTimeout(() => { if (Date.now() - spot.msgT >= 5900) { spot.msg = ""; if (lastData) { renderKpis(lastData); if (glanceVisible()) renderGlance(lastData); } } }, 6000);
 }
 // Where and when, as the phone knows it at the moment of the photo: the car's
 // last position and odometer from the live page, and the clock.
@@ -568,7 +595,7 @@ function spotLog(msg) {
 }
 try {
   const at = +localStorage.getItem("spotArmedAt") || 0;
-  if (at && Date.now() - at < 30 * 60000) { spotAuto._armed = true; spotLog("armed again after reopening"); }
+  if (at && Date.now() - at < 30 * 60000) { spotAuto._armed = true; spotAuto.drivenAt = at; spotLog("armed again after reopening"); }
 } catch (_) { /* private mode */ }
 function spotAutoOn() { return glPref("autoSpot", "on") !== "off"; }
 // In its mount the phone is sideways. Upright, it is in a hand: parked
@@ -576,6 +603,11 @@ function spotAutoOn() { return glPref("autoSpot", "on") !== "off"; }
 // left to look for "the car stopping" would photograph the lift and drop the
 // real spot photo. No camera then.
 function spotMounted() { return window.innerWidth > window.innerHeight; }
+// The Live page is on screen. Not body.glance-on: a phone turned sideways
+// shows the page by a media query and never has that class (it is set only by
+// the wide-screen button), so the no-signal check, which asked for it, had
+// never once run on a phone (24 Dec).
+function spotOnLive() { return glanceTab === "live" && glanceVisible() && document.visibilityState === "visible"; }
 // The last photo Auto Spot took: {id | qid, at (ms), via "P" | "still",
 // thumb (64x48 grey)}. A short stop (dropping someone off) is a P like any
 // other, so: driven on within SPOT_SHORT_MS, that photo is removed; and the
@@ -666,7 +698,7 @@ function spotAutoTick(L) {
   // took a photo every ~10 s (29 Nov, in test).
   const heardAt = nw.ts ? +nw.ts * 1000 : Date.now() - (+nw.age_sec || 0) * 1000;
   const heardNow = nw.age_sec != null && nw.age_sec < 15 && heardAt > (spotAuto.lastRunAt || 0);
-  if (heardNow && ((gear && gear !== "P") || moving)) { spotAuto.armed = true; spotAuto.pSince = 0; spotAuto.retries = 0; spotAuto.retryAt = 0; }
+  if (heardNow && ((gear && gear !== "P") || moving)) { spotAuto.armed = true; spotAuto.drivenAt = Date.now(); spotAuto.pSince = 0; spotAuto.retries = 0; spotAuto.retryAt = 0; }
   if (spotAuto.run) {
     // The ask box (no signal) closes once the car is heard again, driving.
     // Heard since the camera opened, not just lately: near home the camera
@@ -722,6 +754,9 @@ const SPOT_SKY_ACC_M = 60;
 const SPOT_STOP_KMH = 5;
 function spotSky() {
   const c = spotSky.c;
+  // Not answered in 15 s (its own 10 s limit does not run while an iPhone's
+  // permission question is on screen): unknown, not asked for ever.
+  if (c && c.state === "asking" && Date.now() - c.at > 15000) c.state = "noperm";
   if (c && Date.now() - c.at < 60000) return c;
   const r = spotSky.c = { at: Date.now(), state: "asking" };
   const done = (state, acc, moving) => { if (spotSky.c === r) Object.assign(r, { state, acc: acc ? Math.round(acc) : 0, moving: !!moving }); };
@@ -777,7 +812,7 @@ function spotStatus(t) {
   spotAuto.status = t;
   const el = document.querySelector(".gl-spotstat");
   if (el && t) el.textContent = t;
-  else if (lastData && document.body.classList.contains("glance-on")) renderGlance(lastData);
+  else if (lastData && glanceVisible()) renderGlance(lastData);
 }
 function spotNearPlace(lat, lon) {
   if (lat == null || lon == null) return null;
@@ -802,10 +837,19 @@ setInterval(() => {
       if (spotAuto.run.at && Date.now() - spotAuto.run.at > 180000) spotAutoStop("Camera run stuck over 3 min: ended");
       return;
     }
+    spotLocEarly();
+    // Silence counts only while the Live page has been on screen to hear the
+    // car: another tab, another app or the phone upright stops the stream
+    // (or this timer), and the old reading then looks like lost signal.
+    const t = Date.now(), seen = spotOnLive() && spotMounted();
+    if (!seen || t - (spotAuto.tickAt || 0) > 6000) spotAuto.viewSince = t;
+    spotAuto.tickAt = t;
+    if (!seen) spotAuto.pSince = 0;
     const L = glLiveState.data, nw = (L && L.now) || {};
     if (nw.age_sec == null || !glLiveState.recvAt) { spotStatus(null); return; }
-    const quiet = +nw.age_sec + (Date.now() - glLiveState.recvAt) / 1000;
-    if (quiet < 6 || !document.body.classList.contains("glance-on")) spotStatus(null);
+    const viewed = (t - spotAuto.viewSince) / 1000;
+    const quiet = Math.min(+nw.age_sec + (t - glLiveState.recvAt) / 1000, seen ? viewed : Infinity);
+    if (quiet < 6 || !spotOnLive()) spotStatus(null);
     // Past the wait but held back: say why, once per reason.
     const why = (r) => {
       if (quiet >= SPOT_QUIET_NEAR_S) spotStatus("no camera: " + r);
@@ -819,7 +863,7 @@ setInterval(() => {
       && Date.now() - la.at <= SPOT_SHORT_MS;
     if (afterShort) {
       if (quiet < SPOT_QUIET_S) { if (quiet >= 6) spotStatus(`car quiet ${Math.round(quiet)} s after a P photo · looking again at ${SPOT_QUIET_S} s`); return; }
-      if (!spotAutoOn() || document.visibilityState !== "visible" || !document.body.classList.contains("glance-on")) return;
+      if (!spotAutoOn() || !spotOnLive()) return;
       if (!spotMounted()) return why("phone upright (not in its mount)");
       spotLastAuto({ ...la, followed: true });
       spotLog(`no signal ${Math.round(quiet)} s within ${Math.round((Date.now() - la.at) / 60000)} min of a P photo: camera on, new photo only if the view differs`);
@@ -830,8 +874,24 @@ setInterval(() => {
     if (Date.now() < (spotAuto.retryAt || 0)) { spotStatus("camera failed: trying again shortly"); return; }
     if (!spotAutoOn()) return why("Auto Spot is off");
     if (document.visibilityState !== "visible") return why("app not on screen");
-    if (!document.body.classList.contains("glance-on")) return why("not on the Live page");
+    if (!spotOnLive()) return why("not on the Live page");
     if (!spotMounted()) return why("phone upright (not in its mount)");
+    // The car did say Park, but no frame came after it to count the 3 s on
+    // (spotAutoTick runs per frame), or it came late, sent once the car had
+    // signal again: counted here on the phone's own clock. Only soon after
+    // driving, and not on a reading from before the page was on screen until
+    // the stream has had time to send a newer one.
+    if (saidP) {
+      if (t - (spotAuto.drivenAt || 0) > 10 * 60000) return why("last heard in P, not driven for 10 min");
+      if (glLiveState.recvAt < spotAuto.viewSince && viewed < 8) return;
+      if (!spotAuto.pSince) spotAuto.pSince = t;
+      if (t - spotAuto.pSince < SPOT_AUTO_P_MS) return;
+      if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) return why("no camera in this browser");
+      spotAuto.armed = false;
+      spotLog(`in P 3 s, nothing after it from the car: camera on`);
+      spotAutoRun();
+      return;
+    }
     // Last heard at town speed (or stopped at the barrier), then nothing: the
     // signal went. With the full field set the car sends pack current every
     // second, standing at a light included, so a 30 s silence is lost signal,
@@ -847,7 +907,7 @@ setInterval(() => {
     // is only the car's that drops out (its modem is weaker), and the camera
     // then waited through the drive and photographed a light in D (29 Nov).
     // Away from saved places, only with the phone off the server as well.
-    const phoneOff = navigator.onLine === false || Date.now() - glLiveState.recvAt >= SPOT_PHONE_OFF_MS;
+    const phoneOff = navigator.onLine === false || t - Math.max(glLiveState.recvAt, spotAuto.viewSince) >= SPOT_PHONE_OFF_MS;
     // The quick 12 s only rolling in (or with the phone's signal gone too):
     // last heard standing near one, it may be a light by it, and waits 30 s.
     const quick = near && (v > SPOT_STOP_KMH || phoneOff);
@@ -857,7 +917,6 @@ setInterval(() => {
       return;
     }
     if (v > SPOT_CRAWL_KMH) return why(`last heard at ${Math.round(v)} km/h`);
-    if (saidP) return why("last heard in P");
     // Last heard standing in D, away from saved places: a light, a queue or
     // a pick-up bay, whatever the phone's signal or GPS says (30 Nov: with
     // both in strong signal, the camera opened at a light once this check
@@ -1337,6 +1396,7 @@ function showCar() {
 // Enter a car's dashboard. On the backend, set it as the active car first so the
 // whole dashboard follows it; in the static demo there's only one car to show.
 async function openCar(vin) {
+  wantVin = vin || null;
   if (!STATIC_MODE && vin) {
     try {
       await fetch("/api/active-vehicle", {
@@ -5369,13 +5429,49 @@ async function demoDataset() {
   return demoCache;
 }
 
+// Which load is the newest: a slower, older answer (30 days picked, then 365)
+// came back last and was shown under the newer choice.
+let loadSeq = 0;
+// The window the figures on screen are for: what the selector goes back to
+// when a change could not be loaded.
+let shownRange = null;
+// The car asked for (openCar): another car's figures are never kept for it.
+let wantVin = null;
+const LOAD_TIMEOUT_MS = 90_000;   // a sleeping host takes up to a minute to wake
+function loadNote(msg, retry) {
+  const el = document.getElementById("load-note");
+  if (!el) return;
+  el.classList.toggle("hidden", !msg);
+  el.classList.toggle("quiet", !!msg && !retry);
+  el.querySelector("span").textContent = msg || "";
+  el.querySelector("button").classList.toggle("hidden", !retry);
+}
+document.querySelector("#load-note button")?.addEventListener("click", () => load());
+window.addEventListener("online", () => {
+  const b = document.querySelector("#load-note:not(.hidden) button:not(.hidden)");
+  if (b && !document.body.classList.contains("view-home")) load();
+});
+// Why a load failed, in words: never the server's own error page.
+function loadWhy(e) {
+  if (e && e.name === "AbortError") return "The server did not answer";
+  if (navigator.onLine === false || (e instanceof TypeError && /fetch|load failed|network/i.test(e.message))) return "No connection";
+  return e && e.status ? `The server is not ready (${e.status})` : "Could not load";
+}
 async function load() {
+  const seq = ++loadSeq;
   lastLoadAt = Date.now();
   const rawRange = document.getElementById("range").value;
   const sinceCharge = rawRange === "charge";
   const currentDrive = rawRange === "drive";
   const days = sinceCharge || currentDrive ? 90 : +rawRange;
-  document.getElementById("kpis").innerHTML = '<div class="loading">Loading…</div>';
+  // The figures on screen stay, dimmed, until the new ones are here: cleared
+  // first, a failed refresh left the page without any.
+  const kpiEl = document.getElementById("kpis");
+  if (!lastData || !kpiEl.querySelector(".kpi")) kpiEl.innerHTML = '<div class="loading">Loading…</div>';
+  document.body.classList.toggle("reloading", !!lastData);
+  const slow = setTimeout(() => { if (seq === loadSeq) loadNote("Loading…"); }, 700);
+  const ctl = new AbortController(), limit = setTimeout(() => ctl.abort(), LOAD_TIMEOUT_MS);
+  let staleAt = 0;
   try {
     let d, mode;
     if (STATIC_MODE) {
@@ -5387,9 +5483,14 @@ async function load() {
       const extra = currentDrive ? "&current_drive=1" : (sinceCharge ? "&since_charge=1" : "");
       // current_drive is always just the one trip — no cap to raise there.
       const tripsExtra = !currentDrive ? `&trips_limit=${recentTripsLimit}` : "";
-      const res = await fetch(`/api/summary?days=${days}${extra}${tripsExtra}`);
-      if (!res.ok) throw new Error(await res.text());
+      const res = await fetch(`/api/summary?days=${days}${extra}${tripsExtra}`, { signal: ctl.signal });
+      if (!res.ok) throw Object.assign(new Error("summary"), { status: res.status });
       d = await res.json();
+      if (seq !== loadSeq) return;
+      // With no connection the service worker answers with the last copy it
+      // kept, which looked like today's figures: its own date tells.
+      const at = Date.parse(res.headers.get("date") || "");
+      if (at && Date.now() - at > 10 * 60000) staleAt = at;
       // The summary is what settles and saves a trip that ended out of
       // signal, so anything that must cover the same trips (the driving
       // matrix) reads after it, and again whenever the trips it saw change.
@@ -5397,10 +5498,14 @@ async function load() {
       cardUsedPct = sinceCharge && bal.used_pct != null ? bal.used_pct : null;
       document.dispatchEvent(new CustomEvent("ta:summary-loaded", {detail: {
         sig: [drv.total_drives, drv.total_energy_kwh, bal.used_kwh, bal.vampire_kwh].join("|")}}));
-      const health = await (await fetch("/api/health")).json();
-      mode = health.mode;
-      setBuildInfo(health.build);
+      // Only the badge and the build line: never a reason to show no figures.
+      try {
+        const health = await (await fetch("/api/health", { signal: ctl.signal })).json();
+        mode = health.mode;
+        setBuildInfo(health.build);
+      } catch (_) { mode = document.getElementById("mode-badge").textContent.trim() || "live"; }
     }
+    if (seq !== loadSeq) return;
 
     const badge = document.getElementById("mode-badge");
     badge.textContent = mode;
@@ -5472,27 +5577,56 @@ async function load() {
     fillCarInfo(d.vehicle);
 
     lastData = d;
-    renderScore(d);
-    renderKpis(d);
-    renderWeekCompare(d);
-    renderCharts(d);
-    renderBattery(d);
-    renderLists(d);
-    renderInsights(d);
-    renderNarrative(d);
-    renderPlanner(d);
-    renderAssessment(d.assessment, d.currency);
-    renderRecommendations(d.recommendations, d.currency);
-    renderQuickNav();
-    renderGlance(d);
+    shownRange = rawRange;
+    document.body.classList.remove("load-empty");
+    // Each on its own: one part that cannot be drawn does not take the rest
+    // of the page with it.
+    const broken = [];
+    for (const [what, draw] of [
+      ["score", () => renderScore(d)], ["key numbers", () => renderKpis(d)],
+      ["week comparison", () => renderWeekCompare(d)], ["charts", () => renderCharts(d)],
+      ["battery", () => renderBattery(d)], ["trips and charges", () => renderLists(d)],
+      ["insights", () => renderInsights(d)], ["month in words", () => renderNarrative(d)],
+      ["trip planner", () => renderPlanner(d)],
+      ["assessment", () => renderAssessment(d.assessment, d.currency)],
+      ["tips", () => renderRecommendations(d.recommendations, d.currency)],
+      ["shortcuts", () => renderQuickNav()], ["sideways page", () => renderGlance(d)],
+    ]) {
+      try { draw(); } catch (err) { broken.push(what); console.error("render " + what, err); }
+    }
+    if (staleAt) loadNote(`No connection: figures from ${footerDateFmt.format(staleAt)} ${hhmm(new Date(staleAt))}`, true);
+    else loadNote(broken.length ? `Could not draw: ${broken.join(", ")}` : "", broken.length > 0);
 
     const now = new Date();
     const windowText = d.window_label || `${d.window_days}-day window`;
     document.getElementById("footer-meta").textContent =
       `Generated ${footerDateFmt.format(now)} ${hhmm(now)} MYT · ${windowText} · EV Analyzer v0.1`;
   } catch (e) {
-    document.getElementById("kpis").innerHTML =
-      `<div class="loading">Could not load data: ${e.message}</div>`;
+    if (seq !== loadSeq) return;
+    console.error("load", e);
+    const mine = lastData && (!wantVin || [lastData.active_vin, lastData.vehicle && lastData.vehicle.vin].includes(wantVin));
+    if (mine && shownRange != null) {
+      // Back to the window the figures are for: the selector said 7 days over
+      // the figures of another window.
+      const sel = document.getElementById("range"), name = sel.options[sel.selectedIndex];
+      const asked = name ? name.textContent.trim() : "";
+      const moved = sel.value !== shownRange;
+      if (moved) {
+        sel.value = lastRange = shownRange;
+        document.dispatchEvent(new CustomEvent("ta:window-changed"));
+      }
+      loadNote(moved ? `${loadWhy(e)}: ${asked} not loaded, still showing ${sel.options[sel.selectedIndex].textContent.trim()}`
+        : `${loadWhy(e)}: showing the figures from before`, true);
+      if (!kpiEl.querySelector(".kpi")) try { renderKpis(lastData); } catch (_) { /* said above */ }
+    } else {
+      lastData = null;
+      document.body.classList.add("load-empty");
+      kpiEl.innerHTML = '<div class="loading">No figures yet</div>';
+      loadNote(loadWhy(e), true);
+    }
+  } finally {
+    clearTimeout(slow); clearTimeout(limit);
+    if (seq === loadSeq) document.body.classList.remove("reloading");
   }
 }
 
@@ -6143,6 +6277,9 @@ try {
     // Its age was right when it was saved; add the time since.
     if (kept.L.now && kept.L.now.age_sec != null) kept.L.now.age_sec += Math.round((Date.now() - kept.at) / 1000);
     glLiveState.data = kept.L;
+    // Reopened with no signal, no frame would ever set this, and Auto Spot's
+    // no-signal check waited on it for good.
+    glLiveState.recvAt = Date.now();
   }
 } catch (_) { /* nothing kept */ }
 function glanceVisible() {
@@ -6355,6 +6492,7 @@ function glLiveApply(L) {
   }
   glLiveState.data = L;
   glLiveState.recvAt = Date.now();
+  glLiveState.heard = true;
   try { spotAutoTick(L); } catch (_) { /* never in the way of the live page */ }
   // Kept on the phone so the next time it is turned sideways the page opens
   // on the last reading, not on an empty frame waiting for the stream.
@@ -7870,7 +8008,8 @@ function renderGlance(d) {
   glPaint(el, `<div class="gl-main" style="--tc:${cur_tab.c}">${GL_FRAME}
     <div class="gl-head"><span class="gl-tabname">${h(cur_tab.label)}</span><h2>${h(name)}</h2>
       <span class="gl-sub">${h(glanceTab === "live"
-        ? (glLiveState.data && glLiveState.data.driving ? `drive since ${tripWhen(glLiveState.data.trip.start_time)}` : "right now")
+        ? (glLiveState.data && glLiveState.data.driving && glLiveState.data.trip && glLiveState.data.trip.start_time
+          ? `drive since ${tripWhen(glLiveState.data.trip.start_time)}` : "right now")
         : (d.window_label || `${d.window_days}-day window`))}</span>
       ${pg.head || ""}
       ${glanceTab === "live" ? '<span class="gl-chip tone-warn gl-stalechip">Car Signal Weak · Catching Up</span>' : ""}
@@ -8971,6 +9110,13 @@ function renderQuickNav() {
 function openModal(id) { document.getElementById(id).classList.remove("hidden"); }
 function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
 
+// The app tour stops when the Setup Guide closes, however it was closed: a
+// hidden video would go on talking.
+new MutationObserver(() => {
+  const v = document.getElementById("tour-video");
+  if (v && !v.paused && document.getElementById("setup-modal").classList.contains("hidden")) v.pause();
+}).observe(document.getElementById("setup-modal"), { attributes: true, attributeFilter: ["class"] });
+
 // Generic close handlers (× button and backdrop click).
 document.querySelectorAll(".modal").forEach((m) => {
   m.addEventListener("click", (e) => {
@@ -9802,7 +9948,7 @@ if ("serviceWorker" in navigator) {
     // camera is out: the reload waits for the next moment that is not (the
     // app brought back, the car parked and no camera).
     const busy = () => !!(spotAuto.run || (glLiveState.data && glLiveState.data.driving
-      && document.body.classList.contains("glance-on") && document.visibilityState === "visible"));
+      && glanceVisible() && document.visibilityState === "visible"));
     const go = () => { if (reloading) return; reloading = true; window.location.reload(); };
     navigator.serviceWorker.addEventListener("controllerchange", () => {
       if (!busy()) { go(); return; }

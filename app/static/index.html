@@ -106,6 +106,8 @@
       <!-- Where I parked: the spot photo (tap to view), or the camera. -->
       <button id="spot-btn" type="button" class="spot-btn hidden" aria-label="Where I parked"></button>
     </div>
+    <!-- Loading, or could not load: which figures are on screen (loadNote). -->
+    <div id="load-note" class="promote-waiting load-note hidden" role="status"><span></span><button class="btn btn-mini hidden" type="button">Try again</button></div>
     <div id="promote-waiting" class="promote-waiting hidden" role="status">
       <span>Trips or charges are waiting to be added to your history.</span>
       <button id="promote-review" class="btn btn-mini" type="button">Review and add</button>
@@ -233,6 +235,18 @@
         <strong>an hour</strong>. You only do this once. <strong>Do the steps in
         order</strong> — Step 5 must come before you first sign in (Step 6).
       </p>
+
+      <!-- The app tour: made-up data, loaded only when played. -->
+      <div class="guide-easy guide-tour">
+        <strong>🎬 See what the app does (4 min)</strong>
+        A tour of the main features, with voice and subtitles. It uses made-up data.
+        <video id="tour-video" controls playsinline preload="none" width="1280" height="720"
+               poster="/static/docs/app-tour.jpg" src="/static/docs/app-tour.mp4"
+               aria-label="EV Analyzer app tour"></video>
+        <div class="guide-easy-links">
+          <a class="btn" href="/static/docs/app-tour.mp4" target="_blank" rel="noopener" download="EV Analyzer - App Tour.mp4">⬇ Video (9 MB)</a>
+        </div>
+      </div>
 
       <!-- The easy version: the same setup in 11 plain steps, as a page and a
            PDF to read on the side or share (app/static/docs/easy-setup.*;

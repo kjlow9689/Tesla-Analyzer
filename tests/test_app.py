@@ -15339,3 +15339,45 @@ def test_trip_trace_covers_the_ends_the_stream_missed_and_stands_apart():
     finally:
         R._LIVE_MEM.pop(vin, None)
         R._TRACE_PENDING.pop(vin, None)
+
+
+def test_app_tour_video_answers_byte_ranges():
+    """iOS will not play a video from a server that ignores Range."""
+    from app.main import TOUR_PATH, app
+
+    data = TOUR_PATH.read_bytes()
+    url = "/static/docs/app-tour.mp4"
+    with TestClient(app) as client:
+        r = client.get(url, headers={"Range": "bytes=0-1"})
+        assert (r.status_code, r.content) == (206, data[:2])
+        assert r.headers["content-range"] == f"bytes 0-1/{len(data)}"
+        r = client.get(url, headers={"Range": f"bytes={len(data) - 300000}-"})
+        assert (r.status_code, r.content) == (206, data[-300000:])
+        assert client.get(url, headers={"Range": "bytes=-5"}).content == data[-5:]
+        assert client.get(url, headers={"Range": f"bytes={len(data)}-"}).status_code == 416
+        r = client.get(url)
+        assert (r.status_code, r.content) == (200, data)
+        assert r.headers["content-type"] == "video/mp4"
+
+
+def test_auto_spot_does_not_ask_for_the_wide_screen_class():
+    """A phone turned sideways shows the Live page by a media query, without
+    body.glance-on: checks asking for that class kept the no-signal camera
+    (and the wait before an update's reload) from ever working on a phone."""
+    from app.main import STATIC_DIR
+
+    js = (STATIC_DIR / "app.js").read_text()
+    assert 'contains("glance-on")' not in js
+    assert "function spotOnLive()" in js
+
+
+def test_dashboard_load_keeps_the_newest_answer_and_never_shows_a_server_page():
+    """30 days then 365 picked quickly showed the 30-day figures under 365,
+    and a host's error page went into the page as HTML."""
+    from app.main import STATIC_DIR
+
+    js = (STATIC_DIR / "app.js").read_text()
+    body = js[js.index("async function load() {"):js.index("// Live date/time in the header")]
+    assert body.count("if (seq !== loadSeq) return;") >= 3
+    assert "e.message" not in body and "res.text()" not in body
+    assert 'id="load-note"' in (STATIC_DIR / "index.html").read_text()
